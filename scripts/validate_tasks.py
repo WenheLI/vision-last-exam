@@ -121,7 +121,13 @@ def load_frozen_v01() -> dict[str, dict]:
 
 def tracked_task_paths(task_id: str) -> list[str] | None:
     try:
-        lines = git_lines(["ls-tree", "-r", "--name-only", "HEAD", f"tasks/{task_id}"])
+        # NUL-delimited paths avoid Git C-quoting non-ASCII names, which would
+        # otherwise hide assets from both structural and completeness checks.
+        raw = subprocess.check_output(
+            ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD", f"tasks/{task_id}"],
+            cwd=REPO_ROOT,
+        )
+        lines = [p for p in os.fsdecode(raw).split("\0") if p]
     except subprocess.CalledProcessError:
         return None
     if not lines:
@@ -244,6 +250,47 @@ def scan_image_file(
                 errors.append(f"{rel}: source_id {source_id!r} leaked in image metadata {tk}")
 
 
+def probe_av_file(ffprobe: str, path: Path, rel: str, errors: list[str]) -> dict | None:
+    try:
+        raw = subprocess.check_output(
+            [
+                ffprobe,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(path),
+            ],
+            text=True,
+        )
+        return json.loads(raw)
+    except Exception as exc:
+        errors.append(f"{rel}: ffprobe failed ({exc})")
+        return None
+
+
+def check_av_metadata(info: dict, rel: str, source_id: str, errors: list[str]) -> None:
+    """Apply the same anti-leakage rules to embedded and standalone media."""
+    all_tags: dict[str, str] = {}
+    for k, v in (info.get("format", {}).get("tags") or {}).items():
+        all_tags[f"format.{k}"] = str(v)
+    for idx, stream in enumerate(info.get("streams", [])):
+        for k, v in (stream.get("tags") or {}).items():
+            all_tags[f"stream[{idx}].{k}"] = str(v)
+
+    for tag_key, tag_val in all_tags.items():
+        low_k = tag_key.lower()
+        if "location" in low_k or "gps" in low_k:
+            errors.append(f"{rel}: GPS/location metadata present in {tag_key}")
+        if LEAK_PATTERNS.search(tag_val):
+            errors.append(f"{rel}: potential provenance leak in metadata {tag_key}={tag_val!r}")
+        if source_id and len(source_id) >= 6 and source_id.lower() not in {"synthetic", "original"}:
+            if source_id in tag_val:
+                errors.append(f"{rel}: source_id {source_id!r} leaked in metadata {tag_key}")
+
+
 def check_media_and_size(
     task_dir: Path,
     is_frozen_v01: bool,
@@ -268,14 +315,17 @@ def check_media_and_size(
         mb = total_bytes / (1024 * 1024)
         errors.append(
             f"environment/assets total size {mb:.1f} MiB exceeds 30.0 MiB Git limit; "
-            f"host >30 MiB media on {HF_ORG_PREFIX}vle-assets and pull at Docker build time"
+            f"run `python3 scripts/stage_large_assets.py tasks/{task_dir.name} <media-dir>` "
+            f"to stage >30 MiB media on {HF_ORG_PREFIX}vle-assets and pull at Docker build time"
         )
 
     for af in asset_files:
         if SUSPICIOUS_ASSET_NAME_RE.search(af.name):
-            warnings.append(
-                f"{af.relative_to(task_dir)}: filename contains answer/gt keyword; confirm no ground-truth leak"
-            )
+            msg = f"{af.relative_to(task_dir)}: filename contains answer/gt keyword; confirm no ground-truth leak"
+            if is_frozen_v01:
+                warnings.append(msg)
+            else:
+                errors.append(msg)
         if af.suffix.lower() in IMAGE_SUFFIXES:
             scan_image_file(af, task_dir=task_dir, source_id=source_id, errors=errors)
 
@@ -292,23 +342,8 @@ def check_media_and_size(
 
     for vf in videos:
         rel_v = vf.relative_to(task_dir).as_posix()
-        try:
-            raw = subprocess.check_output(
-                [
-                    ffprobe,
-                    "-v",
-                    "quiet",
-                    "-print_format",
-                    "json",
-                    "-show_format",
-                    "-show_streams",
-                    str(vf),
-                ],
-                text=True,
-            )
-            info = json.loads(raw)
-        except Exception as exc:
-            errors.append(f"{rel_v}: ffprobe failed ({exc})")
+        info = probe_av_file(ffprobe, vf, rel_v, errors)
+        if info is None:
             continue
 
         streams = info.get("streams", [])
@@ -336,27 +371,24 @@ def check_media_and_size(
                 f"{rel_v}: silent_video / audio_removed=true must have 0 audio streams (found {len(audio_streams)})"
             )
 
-        all_tags: dict[str, str] = {}
-        for k, v in (info.get("format", {}).get("tags") or {}).items():
-            all_tags[f"format.{k}"] = str(v)
-        for idx, s in enumerate(streams):
-            for k, v in (s.get("tags") or {}).items():
-                all_tags[f"stream[{idx}].{k}"] = str(v)
+        check_av_metadata(info, rel_v, source_id, errors)
 
-        for tag_key, tag_val in all_tags.items():
-            low_k = tag_key.lower()
-            if "location" in low_k or "gps" in low_k:
-                errors.append(f"{rel_v}: GPS/location metadata present in {tag_key}")
-            if LEAK_PATTERNS.search(tag_val):
-                errors.append(
-                    f"{rel_v}: potential provenance leak in metadata {tag_key}={tag_val!r}"
-                )
-            if source_id and len(source_id) >= 6 and source_id.lower() not in {"synthetic", "original"}:
-                if source_id in tag_val:
-                    errors.append(f"{rel_v}: source_id {source_id!r} leaked in metadata {tag_key}")
+    total_standalone_audio_streams = 0
+    for af in standalone_audios:
+        rel_a = af.relative_to(task_dir).as_posix()
+        info = probe_av_file(ffprobe, af, rel_a, errors)
+        if info is None:
+            continue
+        audio_streams = [stream for stream in info.get("streams", []) if stream.get("codec_type") == "audio"]
+        total_standalone_audio_streams += len(audio_streams)
+        if not audio_streams:
+            errors.append(f"{rel_a}: contains no decodable audio stream")
+        if (modality == "silent_video" or audio_removed) and audio_streams:
+            errors.append(f"{rel_a}: silent_video / audio_removed=true must not contain standalone audio")
+        check_av_metadata(info, rel_a, source_id, errors)
 
-    if modality == "audio_visual" and videos and not standalone_audios and total_video_audio_streams == 0:
-        errors.append("modality='audio_visual' has neither embedded video audio streams nor standalone audio files")
+    if modality == "audio_visual" and videos and total_standalone_audio_streams + total_video_audio_streams == 0:
+        errors.append("modality='audio_visual' has neither embedded video audio streams nor valid standalone audio streams")
 
     # Cross-check task.toml declared resolution & duration on single-video tasks
     if len(videos) == 1 and not is_frozen_v01:
@@ -385,7 +417,13 @@ def check_code_and_scripts(task_dir: Path, is_frozen_v01: bool, errors: list[str
         if b"\r\n" in raw_df:
             errors.append("environment/Dockerfile contains Windows CRLF (\\r\\n) line endings; convert to LF")
         df_text = raw_df.decode("utf-8", errors="replace")
-        dockerfile_fetches_hf = (HF_ORG_PREFIX in df_text) or ("vision-last-exam/vle-assets" in df_text)
+        active_df = "\n".join(
+            line for line in df_text.splitlines() if line.strip() and not line.lstrip().startswith("#")
+        )
+        hf_url_re = re.compile(
+            rf"https://huggingface\.co/datasets/vision-last-exam/vle-assets/resolve/[0-9a-f]{{40}}/tasks/{re.escape(task_dir.name)}/"
+        )
+        dockerfile_fetches_hf = bool(hf_url_re.search(active_df)) and ("sha256sum" in active_df)
 
         if re.search(r"^\s*FROM\s+--platform=", df_text, re.IGNORECASE | re.MULTILINE):
             errors.append(
@@ -530,6 +568,7 @@ def validate_task(
     source_idx: dict[tuple[str, str], list[str]],
     bigram_idx: dict[str, set[str]],
     check_media: bool = True,
+    require_materialized_media: bool = False,
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -551,6 +590,22 @@ def validate_task(
     git_paths = tracked_task_paths(task_id)
     all_paths = sorted(set(disk_paths) | set(git_paths or []))
 
+    # A sparse full-corpus pass intentionally omits unchanged media. A scoped
+    # PR or target check must not silently report success without inspecting
+    # every tracked asset in scope.
+    if check_media and require_materialized_media:
+        missing_assets = [
+            p for p in (git_paths or [])
+            if p.startswith("environment/assets/") and not (task_dir / p).is_file()
+        ]
+        if missing_assets:
+            errors.append(
+                f"{len(missing_assets)} tracked environment/assets file(s) not materialized "
+                f"(e.g. {missing_assets[0]}); run git sparse-checkout add "
+                f"'/tasks/{task_id}/environment/assets/**' before scoped media validation"
+            )
+
+    reported_bad_dirs: set[str] = set()
     for rel in all_paths:
         parts = rel.split("/")
         if len(parts) == 1:
@@ -561,10 +616,12 @@ def validate_task(
                 )
         else:
             if parts[0] not in ALLOWED_TOP_DIRS:
-                errors.append(
-                    f"unexpected directory '{parts[0]}/' (Harbor 1.4 allows only environment/, solution/, tests/, authoring/; "
-                    f"move provenance or validation artifacts under authoring/)"
-                )
+                if parts[0] not in reported_bad_dirs:
+                    reported_bad_dirs.add(parts[0])
+                    errors.append(
+                        f"unexpected directory '{parts[0]}/' (Harbor 1.4 allows only environment/, solution/, tests/, authoring/; "
+                        f"move provenance or validation artifacts under authoring/)"
+                    )
             if parts[0] == "environment":
                 if len(parts) == 2 and parts[1] != "Dockerfile":
                     errors.append(
@@ -700,6 +757,12 @@ def validate_task(
     check_range(env_sec, "environment", "storage_mb", 1024, 20480, errors)
     check_range(ver_sec, "verifier", "timeout_sec", 10, 600, errors)
 
+    env_mode = ver_sec.get("environment_mode")
+    if env_mode is not None and env_mode not in {"shared", "separate"}:
+        errors.append(
+            f"[verifier].environment_mode must be 'shared' or 'separate' (got {env_mode!r})"
+        )
+
     if env_sec.get("network_mode") != "public":
         errors.append(
             f"[environment].network_mode must be 'public' for Harbor scheduler compatibility (got {env_sec.get('network_mode')!r})"
@@ -728,11 +791,14 @@ def validate_task(
     return errors, warnings
 
 
-def validate_registry_integrity(frozen_tasks: dict[str, dict], allow_frozen_edit: bool) -> list[str]:
+def validate_registry_integrity(
+    frozen_tasks: dict[str, dict], strict_hashes: bool = False
+) -> tuple[list[str], list[str]]:
     errors: list[str] = []
+    warnings: list[str] = []
     if not frozen_tasks:
         errors.append("registry.json missing or contains 0 frozen v0.1 tasks")
-        return errors
+        return errors, warnings
 
     try:
         ls_out = git_lines(["ls-tree", "HEAD", "tasks/"])
@@ -749,12 +815,25 @@ def validate_registry_integrity(frozen_tasks: dict[str, dict], allow_frozen_edit
         if not (REPO_ROOT / "tasks" / tid / "task.toml").is_file():
             errors.append(f"frozen v0.1 task '{tid}' is missing from tasks/")
             continue
-        if not allow_frozen_edit and tid in current_trees:
-            if current_trees[tid] != spec.get("git_tree"):
-                errors.append(
-                    f"frozen v0.1 task '{tid}' tree hash changed ({spec.get('git_tree')[:7]} -> {current_trees[tid][:7]}) without 'task-fix' label"
-                )
-    return errors
+        if tid in current_trees and current_trees[tid] != spec.get("git_tree"):
+            msg = (
+                f"frozen v0.1 task '{tid}' tree hash differs from registry.json "
+                f"({spec.get('git_tree')[:7]} -> {current_trees[tid][:7]}); refresh registry.json before release"
+            )
+            if strict_hashes:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
+    return errors, warnings
+
+
+def is_protected_frozen_subpath(rel: str) -> bool:
+    """Return True if a subpath under a frozen v0.1 task is media or ground truth."""
+    if rel.startswith("environment/assets/"):
+        return True
+    if rel.startswith("tests/") and rel not in {"tests/evaluate.py", "tests/test.sh"}:
+        return True
+    return False
 
 
 def validate_pr_diff(
@@ -767,6 +846,7 @@ def validate_pr_diff(
     diff_lines = git_lines(["diff", "--name-status", f"{pr_base}...HEAD"])
 
     touched_tasks: set[str] = set()
+    frozen_subpaths: dict[str, list[str]] = {}
     outside_task_files: list[str] = []
 
     for line in diff_lines:
@@ -774,24 +854,49 @@ def validate_pr_diff(
         for p in parts[1:]:
             segs = p.split("/")
             if len(segs) >= 3 and segs[0] == "tasks":
-                touched_tasks.add(segs[1])
+                tid = segs[1]
+                touched_tasks.add(tid)
+                if tid in frozen_tasks:
+                    frozen_subpaths.setdefault(tid, []).append("/".join(segs[2:]))
             else:
                 outside_task_files.append(p)
 
-    for tid in sorted(touched_tasks):
-        if tid in frozen_tasks and not allow_frozen_edit:
-            errors.append(
-                f"PR modifies frozen v0.1 task '{tid}'. Modifying published v0.1 tasks requires an issue and maintainer label 'task-fix'."
-            )
+    touched_frozen = sorted(tid for tid in touched_tasks if tid in frozen_tasks)
+    touched_new = sorted(tid for tid in touched_tasks if tid not in frozen_tasks)
 
-    if touched_tasks and not allow_repo_changes:
-        if len(touched_tasks) > 1 and not allow_frozen_edit:
+    # Scope rules for new tasks are derived strictly from the diff and cannot
+    # be bypassed by stale 'task-fix' or 'infra' labels.
+    if touched_frozen and touched_new:
+        errors.append(
+            f"PR mixes new task(s) ({', '.join(touched_new)}) with frozen v0.1 task(s) ({', '.join(touched_frozen)}). "
+            "Submit new tasks (1 PR = 1 Task) and existing-task fixes in separate PRs."
+        )
+
+    if len(touched_new) > 1:
+        errors.append(
+            f"1 PR = 1 Task rule violated: PR adds {len(touched_new)} new tasks ({', '.join(touched_new)}). Split into one PR per task."
+        )
+
+    if touched_new and outside_task_files:
+        errors.append(
+            f"New task PR must only modify files under tasks/<task-id>/ (unexpected changes: {', '.join(outside_task_files[:5])})"
+        )
+
+    if touched_frozen and outside_task_files and not allow_repo_changes:
+        errors.append(
+            f"Task PR must only modify files under tasks/ (unexpected changes: {', '.join(outside_task_files[:5])})"
+        )
+
+    for tid in touched_frozen:
+        if not (REPO_ROOT / "tasks" / tid / "task.toml").is_file() and not allow_frozen_edit:
             errors.append(
-                f"1 PR = 1 Task rule violated: PR touches {len(touched_tasks)} tasks ({', '.join(sorted(touched_tasks))}). Split into one PR per task."
+                f"PR removes frozen v0.1 task '{tid}' without explicit --allow-frozen-edit / 'allow-frozen-gt-edit' override."
             )
-        if outside_task_files:
+        protected = sorted({rel for rel in frozen_subpaths.get(tid, []) if is_protected_frozen_subpath(rel)})
+        if protected and not allow_frozen_edit:
             errors.append(
-                f"Task PR must only modify files under tasks/<task-id>/ (unexpected changes: {', '.join(outside_task_files[:5])})"
+                f"Frozen v0.1 task '{tid}' modifies protected media/ground-truth ({', '.join(protected[:3])}); "
+                "defer ground-truth/media changes to v0.2 or require maintainer 'allow-frozen-gt-edit' override."
             )
 
     target_dirs = [
@@ -805,6 +910,7 @@ def validate_pr_diff(
 def write_step_summary(
     mode_label: str,
     global_errors: list[str],
+    global_warnings: list[str],
     results: list[tuple[str, list[str], list[str]]],
     frozen_count: int,
 ) -> None:
@@ -831,6 +937,12 @@ def write_step_summary(
             lines.append(f"- ❌ {e}")
         lines.append("")
 
+    if global_warnings:
+        lines.append("#### Registry Notices (non-blocking until release)")
+        for w in global_warnings:
+            lines.append(f"- ⚠️ {w}")
+        lines.append("")
+
     if results and (len(results) <= 15 or failed_tasks > 0 or warn_tasks > 0):
         lines.extend(["| Task ID | Status | Findings |", "| :--- | :---: | :--- |"])
         for tid, errs, warns in results:
@@ -853,12 +965,17 @@ def main() -> int:
     ap.add_argument(
         "--allow-frozen-edit",
         action="store_true",
-        help="Allow modifying frozen v0.1 tasks (auto-enabled when PR has 'task-fix' label)",
+        help="Allow modifying frozen v0.1 media/ground-truth (or add maintainer 'allow-frozen-gt-edit' label)",
     )
     ap.add_argument(
         "--allow-repo-changes",
         action="store_true",
-        help="Allow multi-task or repo-level changes (auto-enabled when PR has 'infra' label)",
+        help="Allow outer repo files alongside frozen task edits (auto-enabled when PR has 'infra' label)",
+    )
+    ap.add_argument(
+        "--strict-registry",
+        action="store_true",
+        help="Fail if any frozen v0.1 task tree hash differs from registry.json (use before tagging a release)",
     )
     args = ap.parse_args()
 
@@ -868,14 +985,19 @@ def main() -> int:
     except Exception:
         pr_labels = set()
 
-    allow_frozen = args.allow_frozen_edit or ("task-fix" in pr_labels)
+    allow_frozen = args.allow_frozen_edit or ("allow-frozen-gt-edit" in pr_labels)
     allow_repo = args.allow_repo_changes or ("infra" in pr_labels)
     frozen_tasks = load_frozen_v01()
     source_idx, bigram_idx = build_corpus_index()
 
     global_errors: list[str] = []
+    global_warnings: list[str] = []
     if not args.task_dirs:
-        global_errors.extend(validate_registry_integrity(frozen_tasks, allow_frozen_edit=allow_frozen))
+        reg_errs, reg_warns = validate_registry_integrity(
+            frozen_tasks, strict_hashes=args.strict_registry
+        )
+        global_errors.extend(reg_errs)
+        global_warnings.extend(reg_warns)
 
     if args.pr_base:
         mode_label = "PR Diff & Media Gate"
@@ -903,6 +1025,7 @@ def main() -> int:
             source_idx=source_idx,
             bigram_idx=bigram_idx,
             check_media=True,
+            require_materialized_media=bool(args.pr_base or args.task_dirs),
         )
         results.append((tdir.name, terrs, twarns))
         if terrs:
@@ -915,6 +1038,11 @@ def main() -> int:
             for w in twarns:
                 print(f"  ! {w}")
 
+    if global_warnings:
+        print("[WARN] Registry notices:")
+        for w in global_warnings:
+            print(f"  ! {w}")
+
     if global_errors:
         print("[FAIL] Repository / PR checks:")
         for e in global_errors:
@@ -923,6 +1051,7 @@ def main() -> int:
     write_step_summary(
         mode_label=mode_label,
         global_errors=global_errors,
+        global_warnings=global_warnings,
         results=results,
         frozen_count=len(frozen_tasks),
     )
@@ -933,7 +1062,7 @@ def main() -> int:
         )
         return 1
 
-    warn_count = sum(len(w) for _, _, w in results)
+    warn_count = len(global_warnings) + sum(len(w) for _, _, w in results)
     print(
         f"Validation PASSED ({len(targets)} task(s) checked, {warn_count} warning(s), v0.1 registry={len(frozen_tasks)} frozen tasks)."
     )
